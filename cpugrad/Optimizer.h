@@ -96,8 +96,11 @@ namespace cpugrad
 				return totalSumSq;
 			}
 
+			// l2WeightDecay is PyTorch Adam's weight_decay: that times the weight is added to the gradient, after clipping.
+			// decoupledWeightDecay is AdamW's, which shrinks the weight directly.
 			void ApplyGradients(float learningRate, float scaleFactor = 1.0f,
-				float weightDecay = 0, // 0.01f,
+				float l2WeightDecay = 0,
+				float decoupledWeightDecay = 0, // 0.01f,
 				float beta1 = 0.9f,
 				float beta2 = 0.999f,
 				float epsilon = 1e-8f)
@@ -114,8 +117,11 @@ namespace cpugrad
 					// Apply scaling factor to the gradient uniformly
 					float clipped_dw = dWeights[w] * scaleFactor;
 
+					// L2 weight decay
+					clipped_dw += l2WeightDecay * weights[w];
+
 					// AdamW Parameter Updates
-					weights[w] -= learningRate * weightDecay * weights[w];
+					weights[w] -= learningRate * decoupledWeightDecay * weights[w];
 
 					m[w] = beta1 * m[w] + (1.0f - beta1) * clipped_dw;
 					v[w] = beta2 * v[w] + (1.0f - beta2) * (clipped_dw * clipped_dw);
@@ -205,6 +211,15 @@ namespace cpugrad
 				this->learningRate = learningRate;
 			}
 
+			// L2 weight decay, as PyTorch Adam's weight_decay: this times each weight is added to its gradient, after the
+			// gradients are clipped. 0 (the default) for none.
+			void SetWeightDecay(float weightDecay)
+			{
+				this->weightDecay = weightDecay;
+			}
+
+			float GetWeightDecay() const { return weightDecay; }
+
 			void CopyWeightsFrom(AdamOptimizerT& otherOptimizer)
 			{
 				for (size_t i = 0; i < weightGrads.size(); i++)
@@ -257,7 +272,7 @@ namespace cpugrad
 
 				for (AdamWeightGradientT<T>& grad : weightGrads)
 				{
-					grad.ApplyGradients(learningRate, scaleFactor);
+					grad.ApplyGradients(learningRate, scaleFactor, weightDecay);
 				}
 			}
 
@@ -308,6 +323,7 @@ namespace cpugrad
 			std::vector<AdamWeightGradientT<T>> weightGrads;
 			float learningRate = 0.004;
 			float learningRateDecay = 0.993f;
+			float weightDecay = 0;
 			float maxNorm = 1.0f;
 	};
 }

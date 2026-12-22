@@ -10,6 +10,14 @@
 #include <utility>
 #include <vector>
 
+// One term of a loss, and its mean over some data (see LossT::MeanLossTermsFromStatistics())
+struct LossTermValue
+{
+	std::string Name;
+	double Weight;	// what the term is multiplied by in the loss
+	double Value;	// before the weight
+};
+
 template <typename T>
 class LossT
 {
@@ -47,6 +55,12 @@ public:
 		(void)stats; (void)numSamples;
 
 		return 0;
+	}
+
+	// The terms that MeanLossFromStatistics() adds up, appended to terms. A loss that isn't a sum has one: itself.
+	virtual void MeanLossTermsFromStatistics(const double* stats, size_t numSamples, std::vector<LossTermValue>& terms)
+	{
+		terms.push_back({ GetName(), 1.0, MeanLossFromStatistics(stats, numSamples) });
 	}
 
 protected:
@@ -244,6 +258,16 @@ class JointLossT : public LossT<T>
 			}
 
 			return total;
+		}
+
+		void MeanLossTermsFromStatistics(const double* stats, size_t numSamples, std::vector<LossTermValue>& termValues) override
+		{
+			for (auto& term : terms)
+			{
+				termValues.push_back({ term.loss->GetName(), term.weight, term.loss->MeanLossFromStatistics(stats, numSamples) });
+
+				stats += term.loss->GetNumMeanStatistics();
+			}
 		}
 
 	private:

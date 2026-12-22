@@ -375,6 +375,25 @@ namespace cpugrad
 				this->epochCallback = std::move(callback);
 			}
 
+			// What SetEpochReportCallback()'s callback is given about an epoch
+			struct EpochReport
+			{
+				size_t Epoch;	// 0-based
+				double Seconds;
+				float LearningRate;
+				double TrainingLoss;	// the training loss on the validation data
+				const std::vector<LossTermValue>& TrainingLossTerms;	// its terms: none for a loss without mean statistics
+				double EvalLoss;	// what the best epoch is picked by
+				bool IsBest;	// the best epoch so far
+			};
+
+			// Called after each epoch (before the epoch callback), for a program that follows training without reading
+			// the printed lines
+			void SetEpochReportCallback(std::function<void(const EpochReport& report)> callback)
+			{
+				this->epochReportCallback = std::move(callback);
+			}
+
 			// The learning rate for TrainModel()'s first epoch (it then decays by GetLearningRateDecay() each epoch)
 			void SetLearningRate(float learningRate)
 			{
@@ -385,6 +404,12 @@ namespace cpugrad
 			void SetLearningRateDecay(float decay)
 			{
 				learningRateDecay = decay;
+			}
+
+			// L2 weight decay, as PyTorch Adam's weight_decay (see AdamOptimizerT::SetWeightDecay()). 0, the default, for none.
+			void SetWeightDecay(float weightDecay)
+			{
+				this->weightDecay = weightDecay;
 			}
 
 			// Weights for TrainModel() to start from, in GetWeights() order, instead of random ones. An empty vector (the
@@ -413,6 +438,7 @@ namespace cpugrad
 			size_t GetNumThreads() const { return modelTrainerWorkers.size(); }
 			float GetLearningRate() const { return initialLearningRate; }
 			float GetLearningRateDecay() const { return learningRateDecay; }
+			float GetWeightDecay() const { return weightDecay; }
 			size_t GetTrainingSize() const { return trainingSize; }
 			size_t GetMiniBatchSize() const { return miniBatchSize; }
 
@@ -505,6 +531,7 @@ namespace cpugrad
 					pending->Times.Verify = std::chrono::duration<double>(finish - pending->Start).count();
 
 					double trainingLoss = overlappedTrainingLoss;
+					std::vector<LossTermValue> trainingLossTerms;
 
 					if (numLossStats > 0)
 					{
@@ -518,10 +545,11 @@ namespace cpugrad
 						}
 
 						trainingLoss = lossFunction->MeanLossFromStatistics(stats.data(), verifySamples - receptiveField);
+						lossFunction->MeanLossTermsFromStatistics(stats.data(), verifySamples - receptiveField, trainingLossTerms);
 					}
 
 					// Worker 1 still has the epoch's weights
-					const bool keepGoing = ReportEpoch(pending->Epoch, pending->LearningRate, pending->Times, trainingLoss, verifyOutput.data(), verifyTarget, verifySamples,
+					const bool keepGoing = ReportEpoch(pending->Epoch, pending->LearningRate, pending->Times, trainingLoss, trainingLossTerms, verifyOutput.data(), verifyTarget, verifySamples,
 						*modelTrainerWorkers[1]->GetModel());
 
 					pending.reset();
@@ -541,6 +569,7 @@ namespace cpugrad
 					trainingData.ShuffleBatches();
 
 					mainWorker->GetOptimizer().SetLearningRate(learningRate);
+					mainWorker->GetOptimizer().SetWeightDecay(weightDecay);
 					mainWorker->GetOptimizer().ResetGradients();
 
 					size_t currentBatchNum = 0;
@@ -677,11 +706,13 @@ namespace cpugrad
 					times.Verify = std::chrono::duration<double>(Clock::now() - verifyStart).count();
 
 					// The training loss on the validation data, for display (MR-STFT over 9 s takes a while, so split it across workers)
-					double trainingLoss = MeanLossOnWorkers(workerPool, verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
+					std::vector<LossTermValue> trainingLossTerms;
+
+					double trainingLoss = MeanLossOnWorkers(workerPool, verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField, trainingLossTerms);
 
 					times.Epoch = std::chrono::duration<double>(Clock::now() - epochStart).count();
 
-					if (!ReportEpoch(epoch, learningRate, times, trainingLoss, verifyOutput.data(), verifyTarget, verifySamples, *modelBackprop))
+					if (!ReportEpoch(epoch, learningRate, times, trainingLoss, trainingLossTerms, verifyOutput.data(), verifyTarget, verifySamples, *modelBackprop))
 						break;
 
 					learningRate *= learningRateDecay;
@@ -891,10 +922,11 @@ namespace cpugrad
 			}
 
 			// Prints an epoch's line (and for the first, its times), and keeps its weights (from weightsModel, which has
-			// them) if it's the best so far. verifyOutput is the model's output on the validation data. Returns false if
+			// them) if it's the best so far. verifyOutput is the model's output on the validation data, and
+			// trainingLossTerms the terms of trainingLoss (empty for a loss without mean statistics). Returns false if
 			// the epoch callback says to stop.
-			bool ReportEpoch(size_t epoch, float learningRate, const EpochTimes& times, double trainingLoss, const T* verifyOutput, const T* verifyTarget, size_t verifySamples,
-				ModelType& weightsModel)
+			bool ReportEpoch(size_t epoch, float learningRate, const EpochTimes& times, double trainingLoss, const std::vector<LossTermValue>& trainingLossTerms,
+				const T* verifyOutput, const T* verifyTarget, size_t verifySamples, ModelType& weightsModel)
 			{
 				const size_t receptiveField = modelBackprop->GetReceptiveField();
 
@@ -935,14 +967,18 @@ namespace cpugrad
 
 				epochsCompleted = epoch + 1;
 
+				if (epochReportCallback)
+					epochReportCallback({ epoch, times.Epoch, learningRate, trainingLoss, trainingLossTerms, err, bestEpoch == (epoch + 1) });
+
 				if (epochCallback)
 					return epochCallback(epoch, err);
 
 				return true;
 			}
 
-			// Mean training loss, split across the workers (each with its own loss instance) if the loss supports it
-			double MeanLossOnWorkers(WorkerPoolT<Worker>& workerPool, const T* output, const T* target, size_t numSamples)
+			// Mean training loss, split across the workers (each with its own loss instance) if the loss supports it, in
+			// which case its terms are appended to terms
+			double MeanLossOnWorkers(WorkerPoolT<Worker>& workerPool, const T* output, const T* target, size_t numSamples, std::vector<LossTermValue>& terms)
 			{
 				const size_t numStats = lossFunction->GetNumMeanStatistics();
 
@@ -963,6 +999,8 @@ namespace cpugrad
 						stats[s] += partStats[s];
 				}
 
+				lossFunction->MeanLossTermsFromStatistics(stats.data(), numSamples, terms);
+
 				return lossFunction->MeanLossFromStatistics(stats.data(), numSamples);
 			}
 
@@ -970,6 +1008,7 @@ namespace cpugrad
 			size_t miniBatchSize = 16;
 			float initialLearningRate = 0.004f;
 			float learningRateDecay = 0.993f;
+			float weightDecay = 0;
 			size_t epochsCompleted = 0;
 			size_t bestEpoch = 0;
 			std::mt19937 rand;
@@ -986,6 +1025,7 @@ namespace cpugrad
 			std::vector<float> initialWeights;	// empty: start from random weights
 			double minLoss;
 			std::function<bool(size_t epoch, double loss)> epochCallback;
+			std::function<void(const EpochReport& report)> epochReportCallback;
 	};
 
 	template <typename T, typename ModelType>
