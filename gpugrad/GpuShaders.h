@@ -62,6 +62,10 @@ namespace gpugrad
 #include "mrstft_frame.spv.inc"
 		};
 
+		inline constexpr uint32_t mrstft_norms[] = {
+#include "mrstft_norms.spv.inc"
+		};
+
 		inline constexpr uint32_t mrstft_overlap_add[] = {
 #include "mrstft_overlap_add.spv.inc"
 		};
@@ -85,6 +89,7 @@ namespace gpugrad
 		GPUGRAD_SHADER(gather_windows)
 		GPUGRAD_SHADER(mse_loss)
 		GPUGRAD_SHADER(mrstft_frame)
+		GPUGRAD_SHADER(mrstft_norms)
 		GPUGRAD_SHADER(mrstft_overlap_add)
 		GPUGRAD_SHADER(reduce_partials)
 

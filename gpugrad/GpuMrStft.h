@@ -3,7 +3,7 @@
 
 #pragma once
 
-// cpugrad's MultiResolutionStftLossT on the GPU (the log-magnitude part, with its floor; not spectral convergence), for
+// cpugrad's MultiResolutionStftLossT on the GPU (the log-magnitude part, with its floor, and spectral convergence), for
 // GpuMiniBatchTrainerT. The output's spectrum is taken as T + FFT(output - target), with T, the target's spectrum,
 // computed once per training window in double on the CPU: float FFTs of the output and target themselves measurably
 // hurt training (see MrStft.h), but the residual's float FFT errs only in proportion to the residual.
@@ -30,16 +30,17 @@ namespace gpugrad
 		{
 			size_t total = 2 * TwiddleTableSize + 1024;	// the twiddles, plus alignment
 
+			// Each resolution's window and frame gradients, and for spectral convergence, two norms a frame and a scale a window
 			for (const StftWindowConfig& res : MrStftDefaultResolutions)
-				total += res.WindowSize + (numWindows * NumFrames(res, numSamples) * res.WindowSize);
+				total += res.WindowSize + (numWindows * ((NumFrames(res, numSamples) * (res.WindowSize + 2)) + 1));
 
 			return total;
 		}
 
-		// Whether a loss term can run here: the "mrstft" loss, without spectral convergence
+		// Whether a loss term can run here: the "mrstft" loss
 		static bool Supports(const cpugrad::LossTerm& term)
 		{
-			return (term.Name == "mrstft") && (term.Params.at("sc") == 0);
+			return (term.Name == "mrstft");
 		}
 
 		GpuMrStftLoss(GpuTrainingContext& context, size_t numSamples) :
@@ -76,6 +77,7 @@ namespace gpugrad
 				res.hann = HannWindow(config.WindowSize);
 				res.hannTable = arena.Allocate(config.WindowSize);
 				res.frames = arena.Allocate(context.GetNumWindows() * res.numFrames * config.WindowSize);
+				res.norms = arena.Allocate(context.GetNumWindows() * res.numFrames * 2);
 
 				context.UploadNow(res.hannTable, res.hann.data(), res.hann.size());
 
@@ -85,12 +87,15 @@ namespace gpugrad
 			}
 
 			spectraFloatsPerWindow = spectraShift;
+
+			spectralScales = arena.Allocate(NumResolutions * context.GetNumWindows());
 		}
 
 		// The loss term's weight and parameters (Supports() must be true)
 		void SetTerm(const cpugrad::LossTerm& term)
 		{
 			weight = term.Weight;
+			spectralWeight = term.Params.at("sc");
 			logMagWeight = term.Params.at("logmag");
 			floorDb = term.Params.at("floor");
 		}
@@ -133,7 +138,8 @@ namespace gpugrad
 			const uint32_t numWindows = (uint32_t)context.GetNumWindows();
 			const double globalScale = lossScale * weight / (double)NumResolutions;
 
-			for (const Resolution& res : resolutions)
+			// stage is STAGE in mrstft_frame.comp, and norms the arena memory it uses for them
+			auto recordFrames = [&](const Resolution& res, FrameStage stage, uint32_t norms)
 			{
 				const size_t n = res.config.FftSize;
 
@@ -141,13 +147,43 @@ namespace gpugrad
 				{
 					uint32_t offsets, spectra, spectraShift, outOffset, outStride, targetShift, numSamples, frames, numFrames, numActive, twiddles, hann;
 					float logScale, floorPower, scale;
+					uint32_t norms;
 				} push = { offsetsTable, spectraTable, res.spectraShift, output.GetOffset(), output.GetWindowStride(), targetShift, (uint32_t)numSamples,
 					res.frames, (uint32_t)res.numFrames, (uint32_t)numActive, twiddleTable, res.hannTable,
 					(float)(logMagWeight * ((double)n * 0.5) / (double)(res.numFrames * NumBins(res.config))), FloorPower(res.config),
-					(float)(globalScale / (double)n) };
+					(float)(globalScale / (double)n), norms };
 
-				context.Dispatch("mrstft_frame", { (uint32_t)n, (uint32_t)TwiddleTableSize, (uint32_t)res.config.WindowSize, (uint32_t)res.config.HopSize },
+				context.Dispatch("mrstft_frame", { (uint32_t)n, (uint32_t)TwiddleTableSize, (uint32_t)res.config.WindowSize, (uint32_t)res.config.HopSize, (uint32_t)stage },
 					push, (uint32_t)res.numFrames, numWindows);
+			};
+
+			if (spectralWeight == 0)
+			{
+				for (const Resolution& res : resolutions)
+					recordFrames(res, FrameStage::LogMagnitude, 0);
+			}
+			else
+			{
+				for (const Resolution& res : resolutions)
+					recordFrames(res, FrameStage::Norms, res.norms);
+
+				struct
+				{
+					uint32_t numWindows, scales, norms[NumResolutions], numFrames[NumResolutions];
+					float weights[NumResolutions];
+				} push{ numWindows, spectralScales };
+
+				for (size_t r = 0; r < NumResolutions; r++)
+				{
+					push.norms[r] = resolutions[r].norms;
+					push.numFrames[r] = (uint32_t)resolutions[r].numFrames;
+					push.weights[r] = (float)(spectralWeight * ((double)resolutions[r].config.FftSize * 0.5));
+				}
+
+				context.Dispatch("mrstft_norms", {}, push, (uint32_t)NumResolutions, NumGroups(numWindows));
+
+				for (size_t r = 0; r < NumResolutions; r++)
+					recordFrames(resolutions[r], FrameStage::Spectral, spectralScales + (uint32_t)r * numWindows);
 			}
 
 			struct
@@ -166,8 +202,16 @@ namespace gpugrad
 		}
 
 	private:
-		static constexpr size_t NumResolutions = 3;		// NUM_RESOLUTIONS in mrstft_overlap_add.comp
+		static constexpr size_t NumResolutions = 3;		// NUM_RESOLUTIONS in mrstft_norms.comp and mrstft_overlap_add.comp
 		static constexpr size_t TwiddleTableSize = 2048;	// the largest FFT size the kernels support
+
+		// What mrstft_frame.comp does (its STAGE)
+		enum class FrameStage : uint32_t
+		{
+			LogMagnitude = 0,
+			Norms = 1,
+			Spectral = 2
+		};
 
 		struct Resolution
 		{
@@ -177,6 +221,7 @@ namespace gpugrad
 			std::vector<float> hann;
 			uint32_t hannTable = 0;		// arena offsets
 			uint32_t frames = 0;
+			uint32_t norms = 0;			// spectral convergence's, by window and frame
 		};
 
 		// cpugrad's framing (StftFrameProcessor): reflect padding by FftSize / 2 on each side
@@ -301,7 +346,10 @@ namespace gpugrad
 		uint32_t twiddleTable = 0;
 		size_t spectraFloatsPerWindow = 0;
 
+		uint32_t spectralScales = 0;	// arena: spectral convergence's gradient scale, by resolution and window
+
 		double weight = 0;
+		double spectralWeight = 0;
 		double logMagWeight = 1;
 		double floorDb = MrStftNoFloorDb;
 	};

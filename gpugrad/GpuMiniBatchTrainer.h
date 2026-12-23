@@ -4,8 +4,8 @@
 #pragma once
 
 // cpugrad's MiniBatchTrainerT on the GPU: each step runs every window of the mini-batch at once, on training data kept
-// on the GPU. MSE and MR-STFT losses (without spectral convergence) run on the GPU too, so a step is one submit; other
-// losses run on the CPU (cpugrad's own, one thread per window) between a forward and a backward submit. The weights
+// on the GPU. MSE and MR-STFT losses run on the GPU too, so a step is one submit; other losses
+// run on the CPU (cpugrad's own, one thread per window) between a forward and a backward submit. The weights
 // and gradients are exchanged with the trainer's optimizer, block for block.
 
 #include <algorithm>

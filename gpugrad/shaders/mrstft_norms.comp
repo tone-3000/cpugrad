@@ -1,0 +1,42 @@
+#version 460
+
+// SPDX-FileCopyrightText: 2026 Majkey25
+// SPDX-License-Identifier: MIT
+
+// Adds up mrstft_frame.comp's norms over each window's frames, for every resolution, and turns them into the scale of
+// the spectral convergence part's gradient: as cpugrad's MultiResolutionStftLossT, the part's weight * (N / 2) / (the
+// difference's norm * the target's norm). One workgroup per resolution and GROUP_SIZE windows, one thread per window.
+
+#include "common.glsl"
+
+#define NUM_RESOLUTIONS 3
+
+layout(push_constant) uniform Push
+{
+	uint numWindows;
+	uint scales;		// arena: [resolution][window]
+	uint norms[NUM_RESOLUTIONS];		// arena: each resolution's [window][frame] (squared difference, squared target)
+	uint numFrames[NUM_RESOLUTIONS];
+	float weights[NUM_RESOLUTIONS];		// each resolution's weight * N / 2
+} p;
+
+void main()
+{
+	const uint res = gl_WorkGroupID.x;
+	const uint window = gl_WorkGroupID.y * GROUP_SIZE + gl_LocalInvocationIndex;
+
+	if (window >= p.numWindows)
+		return;
+
+	const uint numFrames = p.numFrames[res];
+	const uint base = p.norms[res] + window * numFrames * 2;
+
+	vec2 total = vec2(0.0);
+
+	for (uint frame = 0; frame < numFrames; frame++)
+		total += vec2(arena[base + 2 * frame], arena[base + 2 * frame + 1]);
+
+	const float eps = 1e-8;
+
+	arena[p.scales + res * p.numWindows + window] = p.weights[res] / max(sqrt(total.x) * sqrt(total.y), eps);
+}

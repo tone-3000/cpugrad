@@ -3,8 +3,12 @@
 // SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
 // SPDX-License-Identifier: MIT
 
-// One resolution of cpugrad's MultiResolutionStftLossT (log-magnitude part, the floor included; no spectral
-// convergence), one frame of one window per workgroup: from the output and the target to the frame's gradient.
+// One resolution of cpugrad's MultiResolutionStftLossT, one frame of one window per workgroup: from the output and the
+// target to the frame's gradient.
+//
+// The spectral convergence part's gradient depends on two norms over all of a window's frames, so with that part, this
+// kernel runs twice (STAGE): first for each frame's share of the norms, which mrstft_norms.comp adds up, then for the
+// gradient. Without it, only the gradient is needed.
 //
 // The output's spectrum is X = T + FFT(output - target): T, the target's spectrum, comes precomputed (from double
 // FFTs) in the data buffer, so the float FFT here only carries the residual's rounding error, which is small. (Float
@@ -15,14 +19,23 @@
 // covers WIN samples from (N - WIN) / 2. The gradient's frames, windowed and scaled, go to a scratch buffer
 // ([window][frame][WIN]); mrstft_overlap_add.comp adds them up.
 
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
 #define LOCAL_SIZE 256
 
 #include "common.glsl"
+
+// GpuMrStftLoss::FrameStage
+#define STAGE_LOG_MAGNITUDE 0		// the gradient of the log-magnitude part
+#define STAGE_NORMS 1				// the frame's share of the window's norms
+#define STAGE_SPECTRAL 2			// the gradient of both parts
 
 layout(constant_id = 0) const uint N = 2048;
 layout(constant_id = 1) const uint TABLE_N = 2048;
 layout(constant_id = 2) const uint WIN = 1200;
 layout(constant_id = 3) const uint HOP = 240;
+layout(constant_id = 4) const uint STAGE = STAGE_LOG_MAGNITUDE;
 
 const uint M = N / 2;
 const uint PAD = N / 2;
@@ -45,6 +58,8 @@ layout(push_constant) uniform Push
 	float logScale;		// as cpugrad's: logmag weight * (N / 2) / (frames * bins)
 	float floorPower;
 	float scale;		// the loss's scale / the number of resolutions / N (the inverse FFT's scale)
+	uint norms;			// arena: with STAGE_NORMS, the frames' norms, [window][frame] (squared difference, squared target);
+						// with STAGE_SPECTRAL, each window's spectral convergence scale (mrstft_norms.comp)
 } p;
 
 uint twiddleTable = p.twiddles;
@@ -110,10 +125,52 @@ void main()
 
 	barrier();
 
-	// Each bin's gradient, as cpugrad's (in place of D)
 	const uint spectraBase = arenaWords[p.spectra + window] + p.spectraShift + frame * (M + 1) * 2;
 	const float eps = 1e-8;
 
+	if (STAGE == STAGE_NORMS)
+	{
+		vec2 norms = vec2(0.0);
+
+		for (uint k = lane; k <= M; k += LOCAL_SIZE)
+		{
+			const vec2 t = vec2(data[spectraBase + 2 * k], data[spectraBase + 2 * k + 1]);
+			const vec2 x = t + fftB[k];
+
+			const float outputMag = sqrt(max(x.x * x.x + x.y * x.y, eps));
+			const float targetPower = max(t.x * t.x + t.y * t.y, eps);
+			const float magDiff = outputMag - sqrt(targetPower);
+
+			norms += vec2(magDiff * magDiff, targetPower);
+		}
+
+		// Added up by subgroup, then the subgroups in order (in fftA, which is free now)
+		const vec2 subgroupNorms = subgroupAdd(norms);
+
+		if (subgroupElect())
+			fftA[gl_SubgroupID] = subgroupNorms;
+
+		barrier();
+
+		if (lane == 0)
+		{
+			vec2 total = vec2(0.0);
+
+			for (uint sg = 0; sg < gl_NumSubgroups; sg++)
+				total += fftA[sg];
+
+			const uint normsBase = p.norms + (window * p.numFrames + frame) * 2;
+
+			arena[normsBase] = total.x;
+			arena[normsBase + 1] = total.y;
+		}
+
+		return;
+	}
+
+	const float spectralScale = (STAGE == STAGE_SPECTRAL) ? arena[p.norms + window] : 0.0;
+
+	// Each bin's gradient, as cpugrad's (in place of D)
 	for (uint k = lane; k <= M; k += LOCAL_SIZE)
 	{
 		const vec2 t = vec2(data[spectraBase + 2 * k], data[spectraBase + 2 * k + 1]);
@@ -132,7 +189,13 @@ void main()
 		const float magDiff = outputMag - targetMag;
 		const float sign = (magDiff > 0.0) ? 1.0 : ((magDiff < 0.0) ? -1.0 : 0.0);
 
-		const float dLossDMag = (outputPower >= eps) ? (p.logScale * sign * invOutputMag * floorScale) : 0.0;
+		float dLossDMag = p.logScale * sign * invOutputMag * floorScale;
+
+		if (STAGE == STAGE_SPECTRAL)
+			dLossDMag += spectralScale * magDiff;
+
+		if (outputPower < eps)
+			dLossDMag = 0.0;
 
 		vec2 gradient = (dLossDMag * invOutputMag) * x;
 
