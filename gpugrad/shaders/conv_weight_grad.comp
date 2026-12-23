@@ -56,7 +56,7 @@ void main()
 
 	const bool doBias = HAS_BIAS && (k == 0);
 
-	// Two arrays, to keep each small: RADV puts arrays of more than 64 floats in memory (see WeightGradMaxSumsRadv in
+	// Two arrays, to keep each small: some drivers put arrays of more than 64 floats in memory (see WeightGradMaxSumsSmallArrays in
 	// GpuConvKernels.h)
 	float sums[TILE_WEIGHTS];
 	float biasSums[OUT_TILE];

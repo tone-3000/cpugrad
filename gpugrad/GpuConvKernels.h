@@ -26,9 +26,10 @@ namespace gpugrad
 	// than quarters (64): 12 vs 19 ms a step.
 	constexpr uint32_t WeightGradMaxSums = 128;
 
-	// The same for RADV, which puts arrays of more than 64 floats (256 bytes) in memory if they're indexed in a loop it
-	// doesn't unroll, however many registers are free
-	constexpr uint32_t WeightGradMaxSumsRadv = 64;
+	// The same for RADV and NVIDIA. RADV puts arrays of more than 64 floats (256 bytes) in memory if they're indexed in a
+	// loop it doesn't unroll, however many registers are free. NVIDIA's driver slows down the same way: at 16 channels,
+	// this kernel took 199 ms a step with 128 sums and 97 ms with 64 on a GTX 1660 SUPER (2026-12).
+	constexpr uint32_t WeightGradMaxSumsSmallArrays = 64;
 
 	// The output channels each workgroup of the weight-gradient kernel does: OUT_TILE in conv_weight_grad.comp. The
 	// largest divisor of outChannels that keeps the weight sums to maxSums.
@@ -188,7 +189,8 @@ namespace gpugrad
 		GpuTrainingContext* context = dOutput.GetContext();
 
 		const uint32_t numWindows = (uint32_t)context->GetNumWindows();
-		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels, context->GetDevice().IsRadv() ? WeightGradMaxSumsRadv : WeightGradMaxSums);
+		const bool smallArrays = context->GetDevice().IsRadv() || context->GetDevice().IsNvidia();
+		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels, smallArrays ? WeightGradMaxSumsSmallArrays : WeightGradMaxSums);
 		const uint32_t numTiles = OutChannels / outTile;
 		const uint32_t samplesPerThread = WeightGradSamplesPerThread(dOutput.GetNumCols(), numWindows, (uint32_t)kernelSize * numTiles,
 			outTile * InChannels);

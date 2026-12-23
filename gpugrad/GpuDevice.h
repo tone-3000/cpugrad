@@ -126,6 +126,9 @@ namespace gpugrad
 		// Whether the driver is RADV, Mesa's for AMD GPUs (the usual one on Linux)
 		bool IsRadv() const { return isRadv; }
 
+		// Whether the driver is NVIDIA's own
+		bool IsNvidia() const { return isNvidia; }
+
 		// Whether a memory type has all these properties
 		bool HasMemoryType(VkMemoryPropertyFlags properties) const
 		{
@@ -331,6 +334,7 @@ namespace gpugrad
 			name = props2.properties.deviceName;
 			subgroupSize = subgroupProps.subgroupSize;
 			isRadv = (driverProps.driverID == VK_DRIVER_ID_MESA_RADV);
+			isNvidia = (driverProps.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
 			timestampPeriodNs = limits.timestampPeriod;
 			uniformOffsetAlignment = limits.minUniformBufferOffsetAlignment;
 			maxBufferBytes = maintenance3Props.maxMemoryAllocationSize;
@@ -486,6 +490,7 @@ namespace gpugrad
 		GpuDeviceInfo info;
 		uint32_t subgroupSize = 0;
 		bool isRadv = false;
+		bool isNvidia = false;
 		double timestampPeriodNs = 1.0;
 		VkDeviceSize uniformOffsetAlignment = 256;
 		bool hasTimestamps = false;

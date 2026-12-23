@@ -63,7 +63,8 @@ namespace gpugrad
 			numWindows(numWindows),
 			parameterAlignment(std::max<size_t>(4, device.GetUniformOffsetAlignment() / sizeof(float))),
 			parameterCapacity(ParameterCapacity(numParameters, parameterAlignment)),
-			arena(this, (uint32_t)parameterCapacity, arenaCapacity, numWindows)
+			arena(this, (uint32_t)parameterCapacity, arenaCapacity, numWindows),
+			uniformWeights(device.IsNvidia())
 		{
 			const VkDeviceSize bytes = (parameterCapacity + arenaCapacity) * sizeof(float);
 
@@ -150,7 +151,8 @@ namespace gpugrad
 		}
 
 		// Whether the convolution kernels read their weights from uniform buffers rather than the storage buffer, where
-		// they fit. The results are the same but for rounding; which is faster depends on the GPU. Not while recording.
+		// they fit. The results are the same but for rounding; which is faster depends on the GPU. By default, only on
+		// NVIDIA, which reads small uniform buffers through a cache of their own. Not while recording.
 		void SetUniformWeights(bool uniform)
 		{
 			uniformWeights = uniform;
@@ -860,7 +862,7 @@ namespace gpugrad
 		std::vector<GpuRange> deferredReads;
 		bool barrierPending = false;
 		bool fullBarriers = false;
-		bool uniformWeights = false;
+		bool uniformWeights;
 
 		struct GradientReduce
 		{
