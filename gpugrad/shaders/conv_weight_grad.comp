@@ -6,12 +6,14 @@
 // Conv1D weight gradients (Dense is the K = 1 case), for one tap over one chunk of one window: sum over t of
 // dOutput[t] (x) input[t + k * D], and for tap 0 the bias gradient, sum over t of dOutput[t].
 //
-// A workgroup does OUT_TILE of the tap's output channels (gl_WorkGroupID.z = k * the number of tiles + the tile), so
+// A workgroup does OUT_TILE of the tap's output channels (gl_WorkGroupID.x = k * the number of tiles + the tile), so
 // each thread's sums fit in registers: at 16 x 16 channels, all of a tap's would spill to memory, which is many times
-// slower.
+// slower. The taps and tiles are the grid's first dimension, so the workgroups that read the same columns run close
+// together, while the columns are still in the GPU's cache.
 //
 // Each thread keeps its sums in registers, then the group adds them up (subgroup adds, then the subgroups in order)
-// into one partial sum per chunk, laid out like the gradients. reduce_partials.comp adds the partials to the gradients.
+// into one partial sum per chunk, laid out like the gradients. The sums are added 4 at a time, which takes a quarter of
+// the subgroup operations. reduce_partials.comp adds the partials to the gradients.
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -25,6 +27,8 @@ layout(constant_id = 3) const uint D = 1;
 layout(constant_id = 4) const bool HAS_BIAS = false;
 layout(constant_id = 5) const uint SAMPLES_PER_THREAD = 16;
 layout(constant_id = 6) const uint OUT_TILE = 1;	// divides OUT
+layout(constant_id = 7) const bool VEC_IN = false;	// read the input as vec4s (IN and its offsets are multiples of 4)
+layout(constant_id = 8) const bool VEC_OUT = false;	// read dOutput as vec4s (OUT_TILE and its offsets are)
 
 layout(push_constant) uniform Push
 {
@@ -42,16 +46,31 @@ const uint TAP_WEIGHTS = OUT * IN;
 const uint NUM_GRADS = K * TAP_WEIGHTS + (HAS_BIAS ? OUT : 0);
 const uint NUM_TILES = OUT / OUT_TILE;
 const uint TILE_WEIGHTS = OUT_TILE * IN;
-const uint NUM_SUMS = TILE_WEIGHTS + OUT_TILE;	// the tile's weights ([in][tile output]), then its bias
 
-shared float subgroupSums[MAX_SUBGROUPS * NUM_SUMS];
+// Each subgroup's sums as vec4s: the tile's weights ([in][tile output]), then its bias, each padded to 4
+const uint WEIGHT_VECS = (TILE_WEIGHTS + 3) / 4;
+const uint BIAS_VECS = (OUT_TILE + 3) / 4;
+const uint NUM_VECS = WEIGHT_VECS + BIAS_VECS;
+
+shared vec4 subgroupSums[MAX_SUBGROUPS * NUM_VECS];
+
+// Adds up sum (a component of a vec4) over the subgroups, in order
+float SubgroupsTotal(uint sum)
+{
+	float total = 0.0;
+
+	for (uint sg = 0; sg < gl_NumSubgroups; sg++)
+		total += subgroupSums[sg * NUM_VECS + (sum >> 2)][sum & 3];
+
+	return total;
+}
 
 void main()
 {
-	const uint chunk = gl_WorkGroupID.x;
-	const uint window = gl_WorkGroupID.y;
-	const uint k = gl_WorkGroupID.z / NUM_TILES;
-	const uint outStart = (gl_WorkGroupID.z % NUM_TILES) * OUT_TILE;
+	const uint k = gl_WorkGroupID.x / NUM_TILES;
+	const uint outStart = (gl_WorkGroupID.x % NUM_TILES) * OUT_TILE;
+	const uint chunk = gl_WorkGroupID.y;
+	const uint window = gl_WorkGroupID.z;
 	const uint lane = gl_LocalInvocationIndex;
 
 	const bool doBias = HAS_BIAS && (k == 0);
@@ -80,11 +99,44 @@ void main()
 		float dOut[OUT_TILE];
 		float x[IN];
 
-		for (uint o = 0; o < OUT_TILE; o++)
-			dOut[o] = arena[dOutBase + t * OUT + outStart + o];
+		const uint dOutColumn = dOutBase + t * OUT + outStart;
+		const uint inColumn = inBase + (t + k * D) * IN;
 
-		for (uint i = 0; i < IN; i++)
-			x[i] = arena[inBase + (t + k * D) * IN + i];
+		if (VEC_OUT)
+		{
+			for (uint o = 0; o < OUT_TILE; o += 4)
+			{
+				const vec4 v = LoadReadOnly4(dOutColumn + o);
+
+				dOut[o] = v.x;
+				dOut[o + 1] = v.y;
+				dOut[o + 2] = v.z;
+				dOut[o + 3] = v.w;
+			}
+		}
+		else
+		{
+			for (uint o = 0; o < OUT_TILE; o++)
+				dOut[o] = LoadReadOnly(dOutColumn + o);
+		}
+
+		if (VEC_IN)
+		{
+			for (uint i = 0; i < IN; i += 4)
+			{
+				const vec4 v = LoadReadOnly4(inColumn + i);
+
+				x[i] = v.x;
+				x[i + 1] = v.y;
+				x[i + 2] = v.z;
+				x[i + 3] = v.w;
+			}
+		}
+		else
+		{
+			for (uint i = 0; i < IN; i++)
+				x[i] = LoadReadOnly(inColumn + i);
+		}
 
 		for (uint o = 0; o < OUT_TILE; o++)
 		{
@@ -96,39 +148,53 @@ void main()
 		}
 	}
 
-	for (uint j = 0; j < TILE_WEIGHTS; j++)
+	for (uint v = 0; v < WEIGHT_VECS; v++)
 	{
-		const float total = subgroupAdd(sums[j]);
+		vec4 values = vec4(0.0);
+
+		for (uint c = 0; c < 4; c++)
+		{
+			if ((v * 4 + c) < TILE_WEIGHTS)
+				values[c] = sums[v * 4 + c];
+		}
+
+		const vec4 total = subgroupAdd(values);
 
 		if (subgroupElect())
-			subgroupSums[gl_SubgroupID * NUM_SUMS + j] = total;
+			subgroupSums[gl_SubgroupID * NUM_VECS + v] = total;
 	}
 
-	for (uint o = 0; o < OUT_TILE; o++)
+	if (doBias)
 	{
-		const float total = subgroupAdd(biasSums[o]);
+		for (uint v = 0; v < BIAS_VECS; v++)
+		{
+			vec4 values = vec4(0.0);
 
-		if (subgroupElect())
-			subgroupSums[gl_SubgroupID * NUM_SUMS + TILE_WEIGHTS + o] = total;
+			for (uint c = 0; c < 4; c++)
+			{
+				if ((v * 4 + c) < OUT_TILE)
+					values[c] = biasSums[v * 4 + c];
+			}
+
+			const vec4 total = subgroupAdd(values);
+
+			if (subgroupElect())
+				subgroupSums[gl_SubgroupID * NUM_VECS + WEIGHT_VECS + v] = total;
+		}
 	}
 
 	barrier();
 
 	const uint partialBase = p.partials + (window * p.numChunks + chunk) * NUM_GRADS;
-	const uint numSums = doBias ? NUM_SUMS : TILE_WEIGHTS;
 
-	for (uint j = lane; j < numSums; j += GROUP_SIZE)
+	// The tile's weights are a slice of each input's column of the tap
+	for (uint j = lane; j < TILE_WEIGHTS; j += GROUP_SIZE)
+		Store(partialBase + k * TAP_WEIGHTS + (j / OUT_TILE) * OUT + outStart + (j % OUT_TILE), SubgroupsTotal(j));
+
+	// The bias gradient goes after all the taps' weights
+	if (doBias)
 	{
-		float total = 0.0;
-
-		for (uint sg = 0; sg < gl_NumSubgroups; sg++)
-			total += subgroupSums[sg * NUM_SUMS + j];
-
-		// The tile's weights are a slice of each input's column of the tap. The bias gradient goes after all the taps'
-		// weights.
-		const uint destination = (j < TILE_WEIGHTS) ? (k * TAP_WEIGHTS + (j / OUT_TILE) * OUT + outStart + (j % OUT_TILE))
-			: (K * TAP_WEIGHTS + outStart + (j - TILE_WEIGHTS));
-
-		arena[partialBase + destination] = total;
+		for (uint o = lane; o < OUT_TILE; o += GROUP_SIZE)
+			Store(partialBase + K * TAP_WEIGHTS + outStart + o, SubgroupsTotal(WEIGHT_VECS * 4 + o));
 	}
 }

@@ -31,3 +31,9 @@ target_include_directories(cpugrad-test PUBLIC ../deps/NeuralAudio/NeuralAudio)
 add_executable(fft-conv-test FftConvTest.cpp)
 target_link_libraries(fft-conv-test PRIVATE cpugrad)
 target_include_directories(fft-conv-test PRIVATE ../cpugrad)
+
+# Checks the GPU's weight gradients against the CPU's
+if (TARGET gpugrad)
+	add_executable(gpu-trainer-test GpuTrainerTest.cpp GpuTestModel.h)
+	target_link_libraries(gpu-trainer-test PRIVATE gpugrad)
+endif()

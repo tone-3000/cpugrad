@@ -46,7 +46,7 @@ namespace gpugrad
 	// work, but makes fewer workgroups. The most samples that keep WeightGradMinSumsInFlight. On an RX 6700 (2026-12),
 	// against 16 for every layer, this was 10-30% faster on the dilated convolutions and 1x1s with 8 or more channels
 	// (64), 10% on 3 channels' (32), and kept 16 for the condition mix-ins (one input channel).
-	inline uint32_t WeightGradSamplesPerThread(size_t numCols, size_t numWindows, uint32_t numGroupsZ, uint32_t sumsPerThread)
+	inline uint32_t WeightGradSamplesPerThread(size_t numCols, size_t numWindows, uint32_t groupsPerChunk, uint32_t sumsPerThread)
 	{
 		uint32_t samples = WeightGradMaxSamplesPerThread;
 
@@ -55,7 +55,7 @@ namespace gpugrad
 			const size_t chunkSize = (size_t)GroupSize * samples;
 			const size_t numChunks = (numCols + chunkSize - 1) / chunkSize;
 
-			if ((uint64_t)numChunks * numWindows * numGroupsZ * sumsPerThread >= WeightGradMinSumsInFlight)
+			if ((uint64_t)numChunks * numWindows * groupsPerChunk * sumsPerThread >= WeightGradMinSumsInFlight)
 				break;
 
 			samples /= 2;
@@ -204,8 +204,13 @@ namespace gpugrad
 		} sumPush = { input.GetOffset(), input.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)dOutput.GetNumCols(),
 			partials, numChunks };
 
-		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, samplesPerThread, outTile },
-			sumPush, numChunks, numWindows, (uint32_t)kernelSize * numTiles);
+		// vec4 access where the channels and every offset involved allow it
+		const bool vecIn = ((InChannels % 4) == 0) && Vec4Aligned({ input.GetOffset(), input.GetWindowStride() });
+		const bool vecOut = ((outTile % 4) == 0) && Vec4Aligned({ dOutput.GetOffset(), dOutput.GetWindowStride() });
+
+		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad",
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, samplesPerThread, outTile, vecIn, vecOut }, sumPush,
+			(uint32_t)kernelSize * numTiles, numChunks, numWindows);
 	}
 
 	// One gradient block per tap, then one for the bias: the blocks cpugrad's Conv1DBackpropT and DenseBackpropT

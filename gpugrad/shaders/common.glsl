@@ -20,6 +20,14 @@ layout(std430, binding = 0) buffer Arena
 	float arena[];
 };
 
+// Kernels that read through the read-only views below write with Store() or Store4(), so that the first view they use is
+// a writable one. MoltenVK declares the buffer as that view and casts it to the others, and Metal doesn't compile a
+// cast that drops restrict.
+void Store(uint offset, float value)
+{
+	arena[offset] = value;
+}
+
 // The arena's memory as vec4s: Load4() and Store4() read and write 4 floats at once, from an offset that is a multiple
 // of 4 (kernels have VEC specialization constants for this, which the host sets only when every offset involved is)
 layout(std430, binding = 0) buffer Arena4
