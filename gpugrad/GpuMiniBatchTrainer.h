@@ -156,22 +156,82 @@ namespace gpugrad
 				losses.push_back(cpugrad::CreateLoss<float>(spec));
 		}
 
-		// Kept on the GPU: input, then target, then (for an MR-STFT loss on the GPU) each batch's target spectra
+		// Kept with the training data. Needs at least a window's worth.
+		bool SetValidationData(const float* input, size_t numSamples) override
+		{
+			if (numSamples < windowSamples)
+				numSamples = 0;
+
+			validationInput.assign(input, input + numSamples);
+
+			return (numSamples > 0);
+		}
+
+		// A mini-batch of windows at a time, end to end. The last window ends at the last sample, so it overlaps the one
+		// before it.
+		void ComputeValidationOutput(float* output, cpugrad::AdamOptimizerT<float>& optimizer) override
+		{
+			if (validationInput.empty() || (dataSamples == 0))
+				throw std::runtime_error("GPU validation needs SetValidationData(), then SetTrainingData(), first");
+
+			CheckGradientBlocks(optimizer);
+
+			CopyWeightsFrom(optimizer);
+
+			// The next training step has to be recorded again
+			recordedStep.reset();
+
+			const size_t lastStart = validationInput.size() - windowSamples;
+			const size_t receptiveField = windowSamples - outputSamples;
+
+			for (size_t start = 0; start < lastStart + outputSamples; start += numWindows * outputSamples)
+			{
+				for (size_t window = 0; window < numWindows; window++)
+					windowOffsets[window] = (uint32_t)(validationOffset + std::min(start + (window * outputSamples), lastStart));
+
+				context.Begin();
+
+				context.RecordUpload(windowOffsetsTable, windowOffsets.data(), windowOffsets.size());
+
+				RecordGatherInput();
+
+				this->output.SetZero();
+
+				model->Forward(input, this->output);
+
+				context.Submit();
+
+				context.Download(this->output, hostOutput.data());
+
+				for (size_t window = 0; window < numWindows; window++)
+				{
+					const size_t windowStart = std::min(start + (window * outputSamples), lastStart);
+
+					std::copy_n(hostOutput.data() + (window * outputSamples), outputSamples, output + windowStart + receptiveField);
+				}
+			}
+		}
+
+		// Kept on the GPU: input, then target, then the validation input, then (for an MR-STFT loss on the GPU) each batch's
+		// target spectra
 		void SetTrainingData(const float* inputData, const float* targetData, size_t numSamples, const std::vector<cpugrad::TrainingDataBatch>& batches) override
 		{
 			dataSamples = numSamples;
 			batchSpectra.clear();
 
+			validationOffset = 2 * numSamples;
+
+			const size_t spectraOffset = validationOffset + validationInput.size();
 			const size_t spectraFloats = mrStft->GetSpectraFloatsPerWindow();
 
 			if (gpuLoss && (mrStftWeight != 0))
 			{
 				try
 				{
-					context.CreateData((2 * numSamples) + (batches.size() * spectraFloats));
+					context.CreateData(spectraOffset + (batches.size() * spectraFloats));
 
 					for (size_t b = 0; b < batches.size(); b++)
-						batchSpectra[batches[b].Offset] = (uint32_t)((2 * numSamples) + (b * spectraFloats));
+						batchSpectra[batches[b].Offset] = (uint32_t)(spectraOffset + (b * spectraFloats));
 				}
 				catch (const std::runtime_error&)
 				{
@@ -184,14 +244,14 @@ namespace gpugrad
 
 			if (batchSpectra.empty())
 			{
-				context.CreateData(2 * numSamples);
-				context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples) });
+				context.CreateData(spectraOffset);
+				context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples), std::span<const float>(validationInput) });
 
 				return;
 			}
 
-			// The spectra, a chunk of batches at a time, the first chunk uploaded with the input and target (in one
-			// transfer, for data set often, such as each mini-batch's). The chunk buffer is kept too.
+			// The spectra, a chunk of batches at a time, the first chunk uploaded with the rest (in one transfer, for data
+			// set often, such as each mini-batch's). The chunk buffer is kept too.
 			const size_t receptiveField = windowSamples - outputSamples;
 			const size_t chunkBatches = std::min<size_t>(64, batches.size());
 
@@ -211,9 +271,9 @@ namespace gpugrad
 				const std::span<const float> spectra(chunk.data(), targets.size() * spectraFloats);
 
 				if (first == 0)
-					context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples), spectra });
+					context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples), std::span<const float>(validationInput), spectra });
 				else
-					context.UploadData((2 * numSamples) + (first * spectraFloats), { spectra });
+					context.UploadData(spectraOffset + (first * spectraFloats), { spectra });
 			}
 		}
 
@@ -609,6 +669,8 @@ namespace gpugrad
 		GpuSpan<1> dInput;
 
 		size_t dataSamples = 0;		// of the training data (input, then target) on the GPU
+		std::vector<float> validationInput;	// empty: no validation on the GPU
+		size_t validationOffset = 0;		// its place in the data buffer
 
 		// What the last step recorded (with the loss on the GPU) depends on, besides the window offsets: when the next
 		// step's is the same, the recording is run again (GpuTrainingContext::Resubmit())

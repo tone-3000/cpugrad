@@ -27,6 +27,12 @@ target_link_libraries(cpugrad-test PUBLIC cpugrad)
 target_include_directories(cpugrad-test PUBLIC ../cpugrad)
 target_include_directories(cpugrad-test PUBLIC ../deps/NeuralAudio/NeuralAudio)
 
+# Checks validation on the GPU against validation on the CPU
+if (TARGET gpugrad)
+	add_executable(gpu-validation-test GpuValidationTest.cpp GpuTestModel.h)
+	target_link_libraries(gpu-validation-test PRIVATE gpugrad)
+endif()
+
 # Checks FftConv1D against Conv1D, and times both
 add_executable(fft-conv-test FftConvTest.cpp)
 target_link_libraries(fft-conv-test PRIVATE cpugrad)

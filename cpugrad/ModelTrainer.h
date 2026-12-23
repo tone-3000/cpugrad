@@ -131,6 +131,28 @@ namespace cpugrad
 			// Forward, loss and backward for the batches, at the optimizer's weights, adding the weight gradients to the
 			// optimizer's. There are at most the trainer's mini-batch size of them, all the same size.
 			virtual void TrainMiniBatch(const std::vector<TrainingDataBatch>& batches, const T* input, const T* target, double lossScale, AdamOptimizerT<T>& optimizer) = 0;
+
+			// Validation (see ModelTrainerT::SetValidateOnMiniBatchTrainer()), for trainers that can do it.
+
+			// The validation input, before SetTrainingData(): numSamples samples (0 for none). Returns whether this trainer
+			// can validate on it.
+			virtual bool SetValidationData(const T* input, size_t numSamples)
+			{
+				(void)input;
+				(void)numSamples;
+
+				return false;
+			}
+
+			// The model's output for the validation input, at the optimizer's weights: output has as many samples as the
+			// input, and the first ones, the receptive field, aren't written
+			virtual void ComputeValidationOutput(T* output, AdamOptimizerT<T>& optimizer)
+			{
+				(void)output;
+				(void)optimizer;
+
+				throw std::logic_error("This mini-batch trainer can't validate");
+			}
 	};
 
 	// The training loss is set at runtime with SetLoss() (MSE by default). LossEvalType is the metric used to pick the best checkpoint.
@@ -189,7 +211,8 @@ namespace cpugrad
 					miniBatchTrainer->SetLoss(spec);
 			}
 
-			// Train mini-batches with this instead of the CPU workers, which still do validation. Null for the CPU workers.
+			// Train mini-batches with this instead of the CPU workers, which still do validation (but see
+			// SetValidateOnMiniBatchTrainer()). Null for the CPU workers.
 			// TrainModel() first checks it against the CPU workers on one mini-batch. If that fails (or the trainer
 			// throws std::exception while starting), it trains on the CPU workers instead with fallBackToWorkers (saying
 			// so), and otherwise throws MiniBatchTrainerError.
@@ -200,6 +223,14 @@ namespace cpugrad
 
 				if (miniBatchTrainer)
 					miniBatchTrainer->SetLoss(lossSpec);
+			}
+
+			// Whether the mini-batch trainer also runs the model on the validation data after each epoch, if it can, instead
+			// of the CPU workers (which still work out the losses from the output). For when training is so fast that it
+			// waits for the CPU to validate: otherwise the CPU does it while the next epoch trains, at no cost. Off by default.
+			void SetValidateOnMiniBatchTrainer(bool validate)
+			{
+				validateOnMiniBatchTrainer = validate;
 			}
 
 			// What mini-batches train on: the mini-batch trainer's description, or the number of CPU threads
@@ -448,8 +479,13 @@ namespace cpugrad
 
 				TrainingData trainingData(trainingSamples, trainingSize, receptiveField);
 
+				bool trainerValidates = false;
+
 				if (miniBatchTrainer)
-					StartMiniBatchTrainer(input, target, trainingSamples, trainingData.Batches());
+					trainerValidates = StartMiniBatchTrainer(input, target, trainingSamples, trainingData.Batches(), verifyInput, verifySamples);
+
+				if (validateOnMiniBatchTrainer && !trainerValidates)
+					std::cout << "Validating on the CPU: " << (miniBatchTrainer ? miniBatchTrainer->GetDescription() + " can't validate on this data" : "that's where training runs") << std::endl;
 
 				size_t totBatches = trainingData.Batches().size();
 				size_t numMiniBatches = (size_t)std::ceil((float)totBatches / (float)miniBatchSize);
@@ -615,6 +651,9 @@ namespace cpugrad
 							modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
 						}
 
+						if (trainerValidates)
+							miniBatchTrainer->ComputeValidationOutput(verifyOutput.data(), mainWorker->GetOptimizer());
+
 						for (auto& partStats : lossStats)
 							std::fill(partStats.begin(), partStats.end(), 0.0);
 
@@ -631,9 +670,12 @@ namespace cpugrad
 
 							const size_t v = w - 1;
 
-							worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, v, numValidators);
+							if (!trainerValidates)
+							{
+								worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, v, numValidators);
 
-							validatorBarrier.arrive_and_wait();
+								validatorBarrier.arrive_and_wait();
+							}
 
 							// The training loss on the validation data, for display: in numWorkers parts, as
 							// MeanLossOnWorkers() splits it, so it adds up to the same result
@@ -672,7 +714,10 @@ namespace cpugrad
 						modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
 					}
 
-					workerPool.Run([&](Worker& worker, size_t w) { worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, w, numWorkers); });
+					if (trainerValidates)
+						miniBatchTrainer->ComputeValidationOutput(verifyOutput.data(), mainWorker->GetOptimizer());
+					else
+						workerPool.Run([&](Worker& worker, size_t w) { worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, w, numWorkers); });
 
 					times.Verify = std::chrono::duration<double>(Clock::now() - verifyStart).count();
 
@@ -756,14 +801,19 @@ namespace cpugrad
 				}
 			}
 
-			// Gives the mini-batch trainer the training data and checks it (see SetMiniBatchTrainer()). On a failure,
-			// either drops it (training on the CPU workers) or throws MiniBatchTrainerError.
-			void StartMiniBatchTrainer(const T* input, const T* target, size_t numSamples, const std::vector<TrainingDataBatch>& batches)
+			// Gives the mini-batch trainer the training data (and the validation input, if it's to validate) and checks it
+			// (see SetMiniBatchTrainer()). On a failure, either drops it (training on the CPU workers) or throws
+			// MiniBatchTrainerError. Returns whether it will validate.
+			bool StartMiniBatchTrainer(const T* input, const T* target, size_t numSamples, const std::vector<TrainingDataBatch>& batches, const T* validationInput,
+				size_t numValidationSamples)
 			{
 				std::string problem;
+				bool validates = false;
 
 				try
 				{
+					validates = miniBatchTrainer->SetValidationData(validationInput, validateOnMiniBatchTrainer ? numValidationSamples : 0);
+
 					miniBatchTrainer->SetTrainingData(input, target, numSamples, batches);
 
 					const MiniBatchCheck check = CompareMiniBatchTrainer(input, target, batches);
@@ -784,7 +834,7 @@ namespace cpugrad
 				}
 
 				if (problem.empty())
-					return;
+					return validates;
 
 				const std::string description = miniBatchTrainer->GetDescription();
 
@@ -794,6 +844,8 @@ namespace cpugrad
 				std::cout << "Not training on " << description << ": " << problem << ". Training on the CPU instead." << std::endl;
 
 				miniBatchTrainer.reset();
+
+				return false;
 			}
 
 			// One mini-batch (the last of batches, whose data is at the end of the mini-batch trainer's buffers) on the
@@ -976,6 +1028,7 @@ namespace cpugrad
 			std::vector<std::unique_ptr<Worker>> modelTrainerWorkers;
 			std::unique_ptr<MiniBatchTrainerT<T>> miniBatchTrainer;	// null: the workers train
 			bool miniBatchFallBack = false;	// on a failed start or check, train on the workers instead
+			bool validateOnMiniBatchTrainer = false;
 			Worker* mainWorker;
 			ModelType* modelBackprop;
 			LossSpec lossSpec;
